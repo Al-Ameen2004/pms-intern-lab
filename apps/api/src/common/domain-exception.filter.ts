@@ -40,6 +40,9 @@ export class DomainExceptionFilter implements ExceptionFilter {
     }
 
     const pg = exception as { code?: string; message?: string; constraint?: string }
+    const cause = (exception as {cause?: {code?:string}})?.cause
+    if (pg.code === "23P01" || cause?.code === "23P01") return reply.status(409).send({error:"room_unavailable",message:"Room unavailable"})
+    if (["22007","22008","22P02","23514"].includes(pg.code ?? cause?.code ?? "")) return reply.status(422).send({error:"validation_error",message:"Invalid input"})
     this.logger.error(
       `unhandled ${pg.code ?? "error"} ${pg.constraint ?? ""}: ${pg.message ?? String(exception)}`,
     )

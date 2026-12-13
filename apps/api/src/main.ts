@@ -10,6 +10,7 @@ async function bootstrap() {
   const app = await NestFactory.create<NestFastifyApplication>(
     AppModule,
     new FastifyAdapter({ logger: { level: process.env.LOG_LEVEL ?? "info" } }),
+    { rawBody: true },
   )
 
   app.enableCors({

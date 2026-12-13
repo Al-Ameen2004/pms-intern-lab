@@ -1,9 +1,10 @@
 import { Inject, Injectable, Logger } from "@nestjs/common"
-import { and, desc, eq, inArray, sql } from "drizzle-orm"
-import type { CreateBookingInput, BookingStatus } from "@pms/contracts"
+import { and, desc, eq, inArray, sql, or, lte } from "drizzle-orm"
+import { MAX_STAY_NIGHTS, MAX_BOOKING_HORIZON_DAYS, HOLD_TTL_MINUTES, type CreateBookingInput, type BookingStatus, type CreateBlockInput } from "@pms/contracts"
 import type { Database } from "@pms/db"
 import {
   bookingEvents,
+  idempotencyKeys,
   bookings,
   channels,
   guests,
@@ -12,7 +13,7 @@ import {
   roomTypes,
   rooms,
 } from "@pms/db"
-import { addDays, nightsBetween, overlaps } from "@pms/domain"
+import { addDays, nightsBetween, overlaps, todayIn, allowedTransitions } from "@pms/domain"
 import { occupyingStatuses } from "@pms/domain"
 import { DomainError } from "../common/domain-error"
 import { DRIZZLE } from "../db.module"
@@ -23,43 +24,61 @@ export class BookingService {
 
   constructor(@Inject(DRIZZLE) private readonly db: Database) {}
 
-  /**
-   * ---------------------------------------------------------------------
-   * Seeded defect D3 (TASKS.md, hidden tests #1/#2/#3):
-   * availability is checked, then the row is inserted. Two requests can both
-   * pass the check and race to the insert; there is no transaction, no lock,
-   * and a constraint violation surfaces as HTTP 500 instead of 409.
-   * ---------------------------------------------------------------------
-   */
-  async createBooking(input: CreateBookingInput) {
-    const property = await this.property()
+  // All inventory writers acquire the same transaction-scoped lock before reading.
+  async locked<T>(fn: (service: BookingService) => Promise<T>): Promise<T> {
+    return this.db.transaction(async tx => {
+      await tx.execute(sql`select pg_advisory_xact_lock(724001)`)
+      return fn(new BookingService(tx as unknown as Database))
+    })
+  }
 
-    const channelCode = input.source === "walkin" ? "walkin" : "direct"
+  async expireHolds() {
+    const expired = await this.db.update(bookings).set({status: "cancelled", updatedAt: new Date(), version: sql`${bookings.version}+1`})
+      .where(and(eq(bookings.status,"hold"),lte(bookings.holdExpiresAt,new Date()))).returning()
+    for (const b of expired) await this.db.insert(bookingEvents).values({bookingId:b.id,propertyId:b.propertyId,type:"cancelled",actor:"system",payload:{reason:"expired_hold"}})
+  }
+
+  async createBooking(input: CreateBookingInput, key?: string) {
+    return this.locked(async service => {
+      if (key) {
+        if (key.length > 200) throw new DomainError("validation_error","Idempotency key too long",422)
+        const existing = await service.db.query.idempotencyKeys.findFirst({where:eq(idempotencyKeys.key,key)})
+        if (existing) return existing.responseBody
+      }
+      await service.expireHolds()
+      const result = await service.createInternal(input)
+      if (key) await service.db.insert(idempotencyKeys).values({key,scope:"booking",requestHash:"",responseStatus:201,responseBody:result})
+      return result
+    })
+  }
+
+  async createInternal(input: CreateBookingInput, channelOverride?: string, externalRef?: string) {
+    const property = await this.property()
+    const today = todayIn(property.timezone)
+    const valid = (d:string) => { const t = new Date(d+"T00:00:00Z"); return Number.isFinite(t.getTime()) && t.toISOString().slice(0,10) === d }
+    const nights = nightsBetween(input.checkIn,input.checkOut)
+    const errors = []
+    if (!valid(input.checkIn) || input.checkIn < today || input.checkIn > addDays(today,MAX_BOOKING_HORIZON_DAYS)) errors.push({path:"checkIn",message:"Invalid check-in or outside booking horizon"})
+    if (!valid(input.checkOut) || !(nights > 0 && nights <= MAX_STAY_NIGHTS)) errors.push({path:"checkOut",message:"Stay must be 1–30 nights"})
+    if (errors.length) throw new DomainError("validation_error","Invalid dates",422,errors)
+    const type = await this.db.query.roomTypes.findFirst({where:and(eq(roomTypes.id,input.roomTypeId),eq(roomTypes.propertyId,property.id))})
+    if (!type) throw new DomainError("not_found","Room type not found",404)
+    const channelCode = channelOverride ?? (input.source === "walkin" ? "walkin" : "direct")
     const channel = await this.channel(channelCode)
     if (!channel) throw new DomainError("channel_unknown", "Channel not configured", 500)
 
-    // NOTE (defect #14): a guest row is inserted on every request, so the same
-    // person arriving twice becomes two guests.
-    const [guest] = await this.db
-      .insert(guests)
-      .values({
-        name: input.guest.name,
-        email: input.guest.email ?? null,
-        phone: input.guest.phone ?? null,
-      })
-      .returning()
-
+    const conditions = []
+    if (input.guest.email) conditions.push(sql`lower(${guests.email}) = ${input.guest.email.toLowerCase()}`)
+    if (input.guest.phone) conditions.push(eq(guests.phone,input.guest.phone))
+    let guest = conditions.length ? await this.db.query.guests.findFirst({where:or(...conditions)}) : undefined
+    if (!guest) [guest] = await this.db.insert(guests).values({name:input.guest.name,email:input.guest.email ?? null,phone:input.guest.phone ?? null}).returning()
     const room = await this.findFreeRoom(property.id, input.roomTypeId, input.checkIn, input.checkOut)
     if (!room) {
-      throw new DomainError("sold_out", "No room of that category is free for those dates", 409)
+      throw new DomainError(channelOverride ? "sold_out" : "room_unavailable", "No room of that category is free for those dates", 409)
     }
 
-    const type = await this.db.query.roomTypes.findFirst({
-      where: eq(roomTypes.id, input.roomTypeId),
-    })
-
     const holdExpiresAt = input.hold
-      ? new Date(Date.now() + Number(process.env.HOLD_TTL_MINUTES ?? 30) * 60_000)
+      ? new Date(Date.now() + HOLD_TTL_MINUTES * 60_000)
       : null
 
     const [booking] = await this.db
@@ -70,6 +89,7 @@ export class BookingService {
         roomTypeId: input.roomTypeId,
         guestId: guest!.id,
         channelId: channel.id,
+        externalRef,
         checkIn: input.checkIn,
         checkOut: input.checkOut,
         status: input.hold ? "hold" : "confirmed",
@@ -91,6 +111,43 @@ export class BookingService {
     })
 
     return this.getById(booking!.id)
+  }
+
+  async action(id:string, action:string) {
+    const result = await this.locked(async service => {
+      await service.expireHolds()
+      const b = await service.db.query.bookings.findFirst({where:eq(bookings.id,id)})
+      if (!b) throw new DomainError("not_found","Booking not found",404)
+      const target = ({confirm:"confirmed",cancel:"cancelled","check-in":"checked_in","check-out":"checked_out","no-show":"no_show"} as Record<string,BookingStatus>)[action]
+      const allowed = allowedTransitions[b.status as BookingStatus] ?? []
+      if (target === b.status) return service.getById(id)
+      if (!target || !allowed.includes(target)) return new DomainError("invalid_transition","Transition not allowed",409,{allowedTransitions:allowed})
+      await service.transition(b,target,"front-desk")
+      return service.getById(id)
+    })
+    if (result instanceof DomainError) throw result
+    return result
+  }
+
+  async transition(b:typeof bookings.$inferSelect,target:BookingStatus,actor:string) {
+    await this.db.update(bookings).set({status:target,updatedAt:new Date(),version:sql`${bookings.version}+1`,holdExpiresAt:null}).where(eq(bookings.id,b.id))
+    await this.db.insert(bookingEvents).values({bookingId:b.id,propertyId:b.propertyId,type:target,actor,payload:{from:b.status,to:target}})
+  }
+
+  async createBlock(input:CreateBlockInput) {
+    return this.locked(async service => {
+      await service.expireHolds()
+      const property = await service.property()
+      const room = await service.db.query.rooms.findFirst({where:and(eq(rooms.id,input.roomId),eq(rooms.propertyId,property.id))})
+      if (!room) throw new DomainError("not_found","Room not found",404)
+      if (!(input.startsOn < input.endsOn)) throw new DomainError("validation_error","Invalid block dates",422)
+      const stays = await service.db.select().from(bookings).where(and(eq(bookings.roomId,room.id),inArray(bookings.status,occupyingStatuses)))
+      const blocks = await service.db.select().from(roomBlocks).where(eq(roomBlocks.roomId,room.id))
+      const range = {from:input.startsOn,to:input.endsOn}
+      if (stays.some(b=>overlaps(range,{from:b.checkIn,to:b.checkOut})) || blocks.some(b=>overlaps(range,{from:b.startsOn,to:b.endsOn}))) throw new DomainError("room_unavailable","Room occupied or blocked",409)
+      const [block] = await service.db.insert(roomBlocks).values(input).returning()
+      return block
+    })
   }
 
   async list(filters: { from?: string; to?: string; status?: string }) {
@@ -150,11 +207,12 @@ export class BookingService {
   }
 
   /** Naive: fetch candidates, filter in memory with the (buggy) domain overlaps(). */
-  private async findFreeRoom(
+  async findFreeRoom(
     propertyId: number,
     roomTypeId: number,
     checkIn: string,
     checkOut: string,
+    excludeId?: string,
   ) {
     const candidates = await this.db
       .select()
@@ -171,7 +229,7 @@ export class BookingService {
     const ids = candidates.map((c) => c.id)
     const [stays, blocks] = await Promise.all([
       this.db
-        .select({ roomId: bookings.roomId, checkIn: bookings.checkIn, checkOut: bookings.checkOut })
+        .select({ id: bookings.id, roomId: bookings.roomId, checkIn: bookings.checkIn, checkOut: bookings.checkOut })
         .from(bookings)
         .where(and(inArray(bookings.roomId, ids), inArray(bookings.status, occupyingStatuses))),
       this.db
@@ -184,7 +242,7 @@ export class BookingService {
     return (
       candidates.find((room) => {
         const clash =
-          stays.some((s) => s.roomId === room.id && overlaps(wanted, { from: s.checkIn, to: s.checkOut })) ||
+          stays.some((s) => s.id !== excludeId && s.roomId === room.id && overlaps(wanted, { from: s.checkIn, to: s.checkOut })) ||
           blocks.some((b) => b.roomId === room.id && overlaps(wanted, { from: b.startsOn, to: b.endsOn }))
         return !clash
       }) ?? null

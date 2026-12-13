@@ -1,5 +1,5 @@
 import { Inject, Injectable } from "@nestjs/common"
-import { and, eq, inArray } from "drizzle-orm"
+import { and, eq, inArray, sql } from "drizzle-orm"
 import { addDays, eachNight, overlaps } from "@pms/domain"
 import type { Database } from "@pms/db"
 import { bookings, roomBlocks, rooms } from "@pms/db"
@@ -17,7 +17,9 @@ export class AvailabilityService {
   constructor(@Inject(DRIZZLE) private readonly db: Database) {}
 
   async forRange(roomTypeId: number, from: string, to: string): Promise<DayAvailability[]> {
-    const candidates = await this.db
+    return this.db.transaction(async tx => {
+    await tx.execute(sql`select pg_advisory_xact_lock(724001)`)
+    const candidates = await tx
       .select({ id: rooms.id })
       .from(rooms)
       .where(and(eq(rooms.roomTypeId, roomTypeId), eq(rooms.status, "in_service")))
@@ -26,7 +28,7 @@ export class AvailabilityService {
     if (ids.length === 0) return []
 
     const [stays, blocks] = await Promise.all([
-      this.db
+      tx
         .select({
           roomId: bookings.roomId,
           checkIn: bookings.checkIn,
@@ -36,7 +38,7 @@ export class AvailabilityService {
         })
         .from(bookings)
         .where(and(inArray(bookings.roomId, ids), inArray(bookings.status, occupyingStatuses))),
-      this.db
+      tx
         .select({ roomId: roomBlocks.roomId, startsOn: roomBlocks.startsOn, endsOn: roomBlocks.endsOn })
         .from(roomBlocks)
         .where(inArray(roomBlocks.roomId, ids)),
@@ -65,6 +67,7 @@ export class AvailabilityService {
         total: ids.length,
         available: Math.max(0, ids.length - busy.size),
       }
+    })
     })
   }
 }
